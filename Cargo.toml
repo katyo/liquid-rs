@@ -1,0 +1,20 @@
+[package]
+name = "liquid-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures-lite = "2"
+log = "0.4"
+simple_logger = "5"
+static_assertions = "1"
+thiserror = "2"
+
+[dependencies.async-hid]
+version = "0.5"
+default-features = false
+features = ["tokio"]
+
+[dependencies.tokio]
+version = "1"
+features = ["macros", "rt"]
