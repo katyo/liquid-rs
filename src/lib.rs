@@ -1,19 +1,22 @@
 mod proto;
 
 pub use proto::{
-    BootloaderVersion, CentiCelsius, CentiVolts, Color, FANS, Fan, FanMode, FanModes,
-    FirmwareVersion, LEDS, Led, LedDirection, LedEffectMode, LedSpeed, Percents, Rpm, SETPOINTS,
+    BootloaderVersion, CentiCelsius, Color, FANS, Fan, FanMode, FanModes, FirmwareVersion, LEDS,
+    Led, LedCh, LedDirection, LedEffectMode, LedSpeed, MilliVolts, Percents, Rpm, SETPOINTS,
     THERMISTORS, Thermistor, ThermistorsPresence, VoltageRail,
 };
 
 use async_hid::{AsyncHidRead, AsyncHidWrite, Device, DeviceReaderWriter, HidBackend, HidError};
 use core::fmt::{Display, Formatter, Result as FmtResult};
+use core::ops::{Bound, RangeBounds};
 use futures_lite::StreamExt;
 use log::*;
 use proto::{
-    FanDuty, FanModeVal, FanProfile, GetBootloader, GetFanModes, GetFanRpm, GetFirmware,
-    GetRailVoltage, GetThermistorTemperature, GetThermistorsPresence, IsRequest, NoData,
-    RequestBuffer, ResponseBuffer, SetFanDuty, SetFanMode, SetFanProfile, WriteBuffer,
+    BeginLedEffect, FanDuty, FanModeVal, FanProfile, GetBootloader, GetFanModes, GetFanRpm,
+    GetFirmware, GetRailVoltage, GetThermistorTemperature, GetThermistorsPresence, IsRequest,
+    LedChannelState, LedCommit, LedEffect, NoData, Operation, RequestBuffer, ResetLedChannel,
+    ResponseBuffer, SetFanDuty, SetFanMode, SetFanProfile, SetLedChannelState, SetLedEffect,
+    ValueGet, ValuePut,
 };
 use std::collections::HashMap as Map;
 
@@ -129,10 +132,10 @@ impl Handle {
 
     async fn make_request<R: IsRequest>(&mut self, data: &R::RequestData) -> Result<R::ResponseData>
     where
-        for<'w> WriteBuffer<&'w mut RequestBuffer>: Extend<&'w R::RequestData>,
-        R::ResponseData: for<'i> TryFrom<&'i [u8], Error = proto::Error>,
+        R::RequestData: ValuePut,
+        R::ResponseData: ValueGet,
     {
-        let req_buf = RequestBuffer::format::<R>(data);
+        let req_buf = RequestBuffer::format::<R>(data)?;
         trace!("RawReq: {req_buf:?}");
         self.inner.write_output_report(req_buf.as_ref()).await?;
         let mut res_buf = ResponseBuffer::default();
@@ -158,17 +161,15 @@ impl Handle {
 
     /// Get thermistor temperature
     pub async fn thermistor_temperature(&mut self, sensor: &Thermistor) -> Result<CentiCelsius> {
-        self.make_request::<GetThermistorTemperature>(&sensor)
-            .await
-            .map(|value| value.temperature)
+        self.make_request::<GetThermistorTemperature>(&sensor).await
+        //.map(|value| value.temperature)
     }
 
     /// Get all thermistors temperatures
     pub async fn thermistor_temperatures(&mut self) -> Result<Map<Thermistor, CentiCelsius>> {
         let pres = self.thermistors_presence().await?;
         let mut values = Map::default();
-        for sensor in 0..4 {
-            let sensor = sensor.try_into()?;
+        for sensor in Thermistor::MIN {
             if pres.is_connected(&sensor) {
                 let value = self.thermistor_temperature(&sensor).await?;
                 values.insert(sensor, value);
@@ -178,10 +179,18 @@ impl Handle {
     }
 
     /// Get voltage readings
-    pub async fn rail_voltage(&mut self, rail: &VoltageRail) -> Result<CentiVolts> {
-        self.make_request::<GetRailVoltage>(rail)
-            .await
-            .map(|value| value.voltage)
+    pub async fn rail_voltage(&mut self, rail: &VoltageRail) -> Result<MilliVolts> {
+        self.make_request::<GetRailVoltage>(rail).await
+    }
+
+    /// Get all rail voltages
+    pub async fn rail_voltages(&mut self) -> Result<Map<VoltageRail, MilliVolts>> {
+        let mut values = Map::default();
+        for rail in VoltageRail::ALL {
+            let value = self.rail_voltage(&rail).await?;
+            values.insert(*rail, value);
+        }
+        Ok(values)
     }
 
     /// Set fan duty for a specific fan
@@ -196,9 +205,17 @@ impl Handle {
 
     /// Get fan RPM
     pub async fn fan_rpm(&mut self, fan: &Fan) -> Result<Rpm> {
-        self.make_request::<GetFanRpm>(fan)
-            .await
-            .map(|value| value.rpm)
+        self.make_request::<GetFanRpm>(fan).await
+    }
+
+    /// Get all fan RPMs
+    pub async fn fan_rpms(&mut self) -> Result<Map<Fan, Rpm>> {
+        let mut values = Map::default();
+        for fan in Fan::MIN {
+            let value = self.fan_rpm(&fan).await?;
+            values.insert(fan, value);
+        }
+        Ok(values)
     }
 
     /// Get fan modes
@@ -242,44 +259,67 @@ impl Handle {
         .map(|_| ())
     }
 
-    /*
-    /// Get all LED colors
-    pub async fn get_led_colors(&mut self) -> Result<Vec<Color>> {
-        self.make_request::<GetLedColors>(&NoData).await
+    /// LED commit
+    pub async fn led_commit(&mut self) -> Result<()> {
+        self.make_request::<LedCommit>(&Operation::Commit)
+            .await
+            .map(|_| ())
     }
 
-    /// Set LED color for a specific LED
-    pub async fn set_led_color(&mut self, led: u8, color: &Color) -> Result<()> {
-        self.make_request::<SetLedColor>(&(led, color)).await
-    }
-
-    /// Set temperature setpoint for a specific thermistor
-    pub async fn set_setpoint(&mut self, thermistor: u8, temp: i16) -> Result<()> {
-        use proto::SetSetpoint;
-        self.make_request::<SetSetpoint>(&(thermistor, temp)).await
-    }
-
-    /// Get LED effect
-    pub async fn get_led_effect(&mut self) -> Result<proto::LedEffect> {
-        use proto::GetLedEffect;
-        self.make_request::<GetLedEffect>(&NoData).await
+    /// Begin LED effect
+    pub async fn begin_led_effect(&mut self, channel: LedCh) -> Result<()> {
+        self.make_request::<BeginLedEffect>(&channel)
+            .await
+            .map(|_| ())
     }
 
     /// Set LED effect
-    pub async fn set_led_effect(&mut self, effect: &proto::LedEffect) -> Result<()> {
-        use proto::SetLedEffect;
-        self.make_request::<SetLedEffect>(&effect).await
+    pub async fn set_led_effect(
+        &mut self,
+        channel: LedCh,
+        leds: impl RangeBounds<Led>,
+        mode: LedEffectMode,
+        speed: LedSpeed,
+        direction: LedDirection,
+        random_colors: bool,
+        colors: impl IntoIterator<Item = Color>,
+    ) -> Result<()> {
+        let start_led = match leds.start_bound() {
+            Bound::Included(led) => *led,
+            Bound::Excluded(led) => led.clone().next_back().unwrap_or(Led::MIN),
+            Bound::Unbounded => Led::MIN,
+        };
+        let end_led = match leds.end_bound() {
+            Bound::Included(led) => *led,
+            Bound::Excluded(led) => led.clone().next_back().unwrap_or(*led),
+            Bound::Unbounded => Led::MAX,
+        };
+        let num_leds = end_led - start_led;
+        self.make_request::<SetLedEffect>(&LedEffect {
+            channel,
+            start_led,
+            num_leds,
+            mode,
+            speed,
+            direction,
+            random_colors,
+            colors: colors.into_iter().collect(),
+        })
+        .await
+        .map(|_| ())
     }
 
-    /// Get all fan profiles
-    pub async fn get_fan_profiles(&mut self) -> Result<Vec<proto::FanProfile>> {
-        self.make_request::<GetFanProfiles>(&NoData).await
+    /// Reset LED channel
+    pub async fn reset_led_channel(&mut self, channel: LedCh) -> Result<()> {
+        self.make_request::<ResetLedChannel>(&channel)
+            .await
+            .map(|_| ())
     }
 
-    /// Set fan profile
-    pub async fn set_fan_profile(&mut self, profile: &FanProfile) -> Result<()> {
-        self.make_request::<SetFanProfile>(&profile).await;
-        Ok(())
+    /// Set LED channel state
+    pub async fn set_led_channel_state(&mut self, channel: LedCh, state: bool) -> Result<()> {
+        self.make_request::<SetLedChannelState>(&LedChannelState { channel, state })
+            .await
+            .map(|_| ())
     }
-    */
 }

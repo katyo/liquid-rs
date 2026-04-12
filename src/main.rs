@@ -11,8 +11,10 @@ async fn main() -> Result<()> {
     let bl_ver = handle.bootloader_version().await?;
     let t_pres = handle.thermistors_presence().await?;
     let t_vals = handle.thermistor_temperatures().await?;
+    let r_volts = handle.rail_voltages().await?;
+    let f_rpms = handle.fan_rpms().await?;
 
-    println!("Fw: {fw_ver} Bl: {bl_ver} T: {t_pres:?} {t_vals:?}");
+    println!("Fw: {fw_ver} Bl: {bl_ver} T: {t_pres:?} {t_vals:?} V: {r_volts:?} R: {f_rpms:?}");
 
     /*
     writer.write_output_report(&[0x0, 0xb0]).await?;

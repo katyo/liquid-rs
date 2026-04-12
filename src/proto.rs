@@ -5,9 +5,16 @@ use core::{
 
 pub const REQUEST_LEN: usize = 64;
 pub const RESPONSE_LEN: usize = 16;
+
+/// Number of fans
 pub const FANS: usize = 6;
-pub const LEDS: usize = 2;
+/// Number of LED channels
+pub const LED_CHS: usize = 2;
+/// Number of LEDs in stripe
+pub const LEDS: usize = 204;
+/// Number of thermistors
 pub const THERMISTORS: usize = 4;
+/// Number of setpoints
 pub const SETPOINTS: usize = 6;
 
 /// Request type marker
@@ -59,34 +66,17 @@ subject_types! {
         LedEffectMode => "LED effect",
         LedSpeed => "LED speed",
         LedDirection => "LED direction",
-    }
-    DataType {
-        Response => "response",
-        Bootloader => "bootloader",
-        Firmware => "firmware",
-        ThermistorsPresence => "thermistors presence",
-        ThermistorTemperature => "thermistor temperature",
-        RailVoltage => "rail voltage",
-        FanMode => "fan mode",
-        FanRpm => "fan RPM",
-        FanDuty => "fan duty",
-        FanProfile => "fan profile",
-        Percents => "percents",
-        Rpm => "RPM",
-        CentiCelsius => "centi celsius",
-        CentiVolts => "centi volts",
-        LedChannelState => "LED channel state",
-        LedEffect => "LED effect",
-        Color => "color",
+        Operation => "operation",
     }
     ChannelType {
         Thermistor => "thermistor",
         Fan => "fan",
-        Led => "led",
+        LedCh => "LED channel",
+        Led => "LED",
     }
     ValueType {
         CentiCelsius => "centi celsius",
-        CentiVolts => "centi volts",
+        MilliVolts => "centi volts",
         Percents => "percents",
         Rpm => "rpm",
     }
@@ -108,11 +98,87 @@ pub enum Error {
     #[error("Unknown enum value {0} ({1})")]
     UnknownEnumValue(EnumType, u8),
     /// Insufficient data for response
-    #[error("Insufficient data for {0} ({1} < {2})")]
-    InsufficientData(DataType, usize, u8),
+    #[error("Insufficient data ({0} < {1})")]
+    InsufficientData(usize, usize),
     /// Insufficiend free space
     #[error("Insufficient space ({0} > {1})")]
     InsufficientSpace(usize, usize),
+}
+
+pub trait ValueGet: Sized {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self>;
+}
+
+pub trait ValuePut {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()>;
+}
+
+macro_rules! io_impls {
+    (bytes: $($type:ident;)*) => {
+        $(
+            impl ValueGet for $type {
+                fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+                    let mut bytes = [0u8; size_of::<Self>()];
+                    buffer.read(&mut bytes)?;
+                    Ok(Self::from_be_bytes(bytes))
+                }
+            }
+
+            impl ValuePut for $type {
+                fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+                    buffer.write(&self.to_be_bytes())
+                }
+            }
+        )*
+    };
+
+    (inner[$field_id:ident: $field_type:ident]: $($type:ident;)*) => {
+        $(
+            impl ValueGet for $type {
+                fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+                    Ok(Self { $field_id: <$field_type>::get(buffer)? })
+                }
+            }
+
+            impl ValuePut for $type {
+                fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+                    self.$field_id.put(buffer)
+                }
+            }
+        )*
+    };
+}
+
+io_impls! {
+    bytes: u8; u16;
+}
+
+/// Read data helper
+pub struct ReadBuffer<B> {
+    buffer: B,
+    offset: usize,
+}
+
+impl<B: AsRef<[u8]>> ReadBuffer<B> {
+    pub fn new(buffer: B) -> Self {
+        Self { buffer, offset: 0 }
+    }
+
+    pub fn read<T: AsMut<[u8]>>(&mut self, mut data: T) -> Result<()> {
+        let data = data.as_mut();
+        let buffer = self.buffer.as_ref();
+        let awail = buffer.len() - self.offset;
+        if awail < data.len() {
+            return Err(Error::InsufficientData(data.len(), awail as _));
+        }
+        data.copy_from_slice(&buffer[self.offset..self.offset + data.len()]);
+        self.offset += data.len();
+        Ok(())
+    }
+
+    pub fn get<T: ValueGet>(&mut self) -> Result<T> {
+        T::get(self)
+    }
 }
 
 /// Write data helper
@@ -138,8 +204,8 @@ impl<B: AsMut<[u8]>> WriteBuffer<B> {
         Ok(())
     }
 
-    pub fn push(&mut self, data: u8) -> Result<()> {
-        self.write(&[data])
+    pub fn put<T: ValuePut>(&mut self, data: T) -> Result<()> {
+        data.put(self)
     }
 }
 
@@ -168,15 +234,15 @@ impl AsMut<[u8]> for RequestBuffer {
 }
 
 impl RequestBuffer {
-    pub fn format<R: IsRequest>(data: &R::RequestData) -> Self
+    pub fn format<R: IsRequest>(data: &R::RequestData) -> Result<Self>
     where
-        for<'w> WriteBuffer<&'w mut RequestBuffer>: Extend<&'w R::RequestData>,
+        R::RequestData: ValuePut,
     {
         let mut buffer = RequestBuffer::default();
         let mut writer = WriteBuffer::new(&mut buffer);
-        writer.push(R::REQUEST_TYPE as _);
-        writer.extend([data]);
-        buffer
+        writer.put(R::REQUEST_TYPE as u8)?;
+        data.put(&mut writer)?;
+        Ok(buffer)
     }
 }
 
@@ -206,23 +272,22 @@ impl AsMut<[u8]> for ResponseBuffer {
 impl ResponseBuffer {
     pub fn parse<R: IsRequest>(&self, max_len: Option<usize>) -> Result<R::ResponseData>
     where
-        for<'r> R::ResponseData: TryFrom<&'r [u8], Error = Error>,
+        R::ResponseData: ValueGet,
     {
         let len = max_len
             .map(|max_len| max_len.min(RESPONSE_LEN))
             .unwrap_or(RESPONSE_LEN);
 
         let data = &self.data[..len];
+        let mut reader = ReadBuffer::new(&data);
 
-        if data.len() < 1 {
-            return Err(Error::InsufficientData(DataType::Response, data.len(), 1));
-        }
+        let status = Status::get(&mut reader)?;
 
-        if let Status::Error(code) = data[0].into() {
+        if let Status::Error(code) = status {
             return Err(Error::BadStatus(code));
         }
 
-        Ok(data[1..].try_into()?)
+        R::ResponseData::get(&mut reader)
     }
 }
 
@@ -232,26 +297,19 @@ pub struct FanDuty {
     pub duty: Percents,
 }
 
-impl<'i> TryFrom<&'i [u8]> for FanDuty {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < 2 {
-            return Err(Error::InsufficientData(DataType::FanDuty, value.len(), 2));
-        }
+impl ValueGet for FanDuty {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
         Ok(FanDuty {
-            fan: value[0].try_into()?,
-            duty: value[1..].try_into()?,
+            fan: buffer.get()?,
+            duty: buffer.get()?,
         })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i FanDuty> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FanDuty>>(&mut self, iter: T) {
-        for FanDuty { fan, duty } in iter {
-            self.push((*fan).into());
-            self.push((*duty).into());
-        }
+impl ValuePut for FanDuty {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        buffer.put(self.fan)?;
+        buffer.put(self.duty)
     }
 }
 
@@ -263,33 +321,19 @@ pub struct FanProfile {
     pub rpms: [Rpm; SETPOINTS],
 }
 
-impl<'i> TryFrom<&'i [u8]> for FanProfile {
-    type Error = Error;
-
-    fn try_from(input: &'i [u8]) -> Result<Self> {
-        if input.len() < 14 {
-            return Err(Error::InsufficientData(
-                DataType::FanProfile,
-                input.len(),
-                14,
-            ));
-        }
-
-        let fan = input[0].try_into()?;
-        let sensor = input[1].try_into()?;
-
-        let mut input = &input[2..];
+impl ValueGet for FanProfile {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let fan = Fan::get(buffer)?;
+        let sensor = Thermistor::get(buffer)?;
 
         let mut temps = [CentiCelsius::MIN; SETPOINTS];
         for temp in &mut temps {
-            *temp = input.try_into()?;
-            input = &input[size_of::<CentiCelsius>()..];
+            *temp = CentiCelsius::get(buffer)?;
         }
 
         let mut rpms = [Rpm::MIN; SETPOINTS];
         for rpm in &mut rpms {
-            *rpm = input.try_into()?;
-            input = &input[size_of::<Rpm>()..];
+            *rpm = Rpm::get(buffer)?;
         }
 
         Ok(FanProfile {
@@ -301,20 +345,17 @@ impl<'i> TryFrom<&'i [u8]> for FanProfile {
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i FanProfile> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FanProfile>>(&mut self, iter: T) {
-        for FanProfile {
-            fan,
-            sensor,
-            temps,
-            rpms,
-        } in iter
-        {
-            self.push((*fan).into());
-            self.push((*sensor).into());
-            self.extend(temps);
-            self.extend(rpms);
+impl ValuePut for FanProfile {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.fan.put(buffer)?;
+        self.sensor.put(buffer)?;
+        for temp in &self.temps {
+            temp.put(buffer)?;
         }
+        for rpm in &self.rpms {
+            rpm.put(buffer)?;
+        }
+        Ok(())
     }
 }
 
@@ -324,26 +365,18 @@ pub struct FanModeVal {
     pub mode: FanMode,
 }
 
-impl<'i> TryFrom<&'i [u8]> for FanModeVal {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < 2 {
-            return Err(Error::InsufficientData(DataType::FanMode, value.len(), 2));
-        }
-        Ok(FanModeVal {
-            fan: value[0].try_into()?,
-            mode: value[1].try_into()?,
-        })
+impl ValueGet for FanModeVal {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let fan = buffer.get()?;
+        let mode = buffer.get()?;
+        Ok(FanModeVal { fan, mode })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i FanModeVal> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FanModeVal>>(&mut self, iter: T) {
-        for FanModeVal { fan, mode } in iter {
-            self.push((*fan).into());
-            self.push(*mode as _);
-        }
+impl ValuePut for FanModeVal {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        buffer.put(self.fan)?;
+        buffer.put(self.mode)
     }
 }
 
@@ -399,41 +432,99 @@ requests! {
     GetFirmware = 0x02 => "get firmware": NoData => FirmwareVersion;
     GetBootloader = 0x06 => "get bootloader": NoData => BootloaderVersion;
     GetThermistorsPresence = 0x10 => "get thermistors presence": NoData => ThermistorsPresence;
-    GetThermistorTemperature = 0x11 => "get temperature": Thermistor => ThermistorTemperature;
-    GetRailVoltage = 0x12 => "get voltage": VoltageRail => RailVoltage;
+    GetThermistorTemperature = 0x11 => "get temperature": Thermistor => CentiCelsius;
+    GetRailVoltage = 0x12 => "get voltage": VoltageRail => MilliVolts;
     GetFanModes = 0x20 => "get fan modes": NoData => FanModes;
-    GetFanRpm = 0x21 => "get fan RPM": Fan => FanRpm;
+    GetFanRpm = 0x21 => "get fan RPM": Fan => Rpm;
     SetFanDuty = 0x23 => "set fan duty": FanDuty => NoData;
     SetFanProfile = 0x25 => "set fan profile": FanProfile => NoData;
     SetFanMode = 0x28 => "set fan mode": FanModeVal => NoData;
-    LedCommit = 0x33 => "LED commit": NoData => NoData;
-    BeginLedEffect = 0x34 => "begin LED effect": Led => NoData;
+    LedCommit = 0x33 => "LED commit": Operation => NoData;
+    BeginLedEffect = 0x34 => "begin LED effect": LedCh => NoData;
     SetLedEffect = 0x35 => "set LED effect": LedEffect => NoData;
-    ResetLedChannel = 0x37 => "reset LED channel": Led => NoData;
+    ResetLedChannel = 0x37 => "reset LED channel": LedCh => NoData;
     SetLedChannelState = 0x38 => "set LED channel state": LedChannelState => NoData;
 }
 
 macro_rules! channel_types {
-    ($($(#[$($type_meta:meta)*])* $type_id:ident: $value_type:ty [..=$value_max:ident];)*) => {
+    ($($(#[$($type_meta:meta)*])* $type_id:ident: $val_type:ty [..$val_num:ident];)*) => {
         $(
             $(#[$($type_meta)*])*
             #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
             #[repr(transparent)]
             pub struct $type_id {
-                value: $value_type,
+                value: $val_type,
             }
 
-            impl From<$type_id> for $value_type {
+            impl $type_id {
+                pub const MIN: $type_id = $type_id { value: 0 };
+                pub const MAX: $type_id = $type_id { value: ($val_num - 1) as _ };
+            }
+
+            impl Iterator for $type_id {
+                type Item = Self;
+
+                fn next(&mut self) -> Option<Self> {
+                    if self.value < $val_num as _ {
+                        let prev = *self;
+                        self.value += 1;
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                }
+            }
+
+            impl DoubleEndedIterator for $type_id {
+                fn next_back(&mut self) -> Option<Self> {
+                    if self.value < $val_num as _ {
+                        let prev = *self;
+                        if self.value > 0 {
+                            self.value -= 1;
+                        } else {
+                            self.value = $val_num as _;
+                        }
+                        Some(prev)
+                    } else {
+                        None
+                    }
+                }
+            }
+
+            impl core::ops::Sub<$type_id> for $type_id {
+                type Output = $val_type;
+                fn sub(self, other: Self) -> Self::Output {
+                    if self.value > other.value {
+                        self.value - other.value
+                    } else {
+                        0
+                    }
+                }
+            }
+
+            impl From<$type_id> for $val_type {
                 fn from(value: $type_id) -> Self {
                     value.value
                 }
             }
 
-            impl TryFrom<$value_type> for $type_id {
+            impl From<$type_id> for u32 {
+                fn from(value: $type_id) -> Self {
+                    value.value as _
+                }
+            }
+
+            impl From<$type_id> for usize {
+                fn from(value: $type_id) -> Self {
+                    value.value as _
+                }
+            }
+
+            impl TryFrom<$val_type> for $type_id {
                 type Error = Error;
 
-                fn try_from(value: $value_type) -> Result<Self> {
-                    if value < $value_max as _ {
+                fn try_from(value: $val_type) -> Result<Self> {
+                    if value < $val_num as _ {
                         Ok(Self { value })
                     } else {
                         Err(Error::BadChannel(ChannelType::$type_id, value as _))
@@ -441,11 +532,39 @@ macro_rules! channel_types {
                 }
             }
 
-            impl<'i, B: AsMut<[u8]>> Extend<&'i $type_id> for WriteBuffer<B> {
-                fn extend<T: IntoIterator<Item = &'i $type_id>>(&mut self, iter: T) {
-                    for value in iter {
-                        self.write(&value.value.to_be_bytes());
+            impl TryFrom<u32> for $type_id {
+                type Error = Error;
+
+                fn try_from(value: u32) -> Result<Self> {
+                    if value < $val_num as _ {
+                        Ok(Self { value: value as _ })
+                    } else {
+                        Err(Error::BadChannel(ChannelType::$type_id, value as _))
                     }
+                }
+            }
+
+            impl TryFrom<usize> for $type_id {
+                type Error = Error;
+
+                fn try_from(value: usize) -> Result<Self> {
+                    if value < $val_num as _ {
+                        Ok(Self { value: value as _ })
+                    } else {
+                        Err(Error::BadChannel(ChannelType::$type_id, value as _))
+                    }
+                }
+            }
+
+            impl ValueGet for $type_id {
+                fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+                    <$val_type>::get(buffer).and_then(Self::try_from)
+                }
+            }
+
+            impl ValuePut for $type_id {
+                fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+                    self.value.put(buffer)
                 }
             }
         )*
@@ -453,148 +572,102 @@ macro_rules! channel_types {
 }
 
 channel_types! {
-    Thermistor: u8 [..=THERMISTORS];
-    Fan: u8 [..=FANS];
-    Led: u8 [..=LEDS];
+    Thermistor: u8 [..THERMISTORS];
+    Fan: u8 [..FANS];
+    LedCh: u8 [..LED_CHS];
+    Led: u8 [..LEDS];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NoData;
 
-impl TryFrom<&[u8]> for NoData {
-    type Error = Error;
-
-    fn try_from(_value: &[u8]) -> Result<Self> {
-        Ok(Self)
+impl ValueGet for NoData {
+    fn get<B: AsRef<[u8]>>(_buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        Ok(NoData)
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i NoData> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i NoData>>(&mut self, _iter: T) {}
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum FanMode {
-    Disconnected = 0x00,
-    Dc = 0x01,
-    Pwm = 0x02,
-}
-
-impl TryFrom<u8> for FanMode {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x00 => Self::Disconnected,
-            0x01 => Self::Dc,
-            0x02 => Self::Pwm,
-            _ => return Err(Error::UnknownEnumValue(EnumType::FanMode, value)),
-        })
+impl ValuePut for NoData {
+    fn put<B: AsMut<[u8]>>(&self, _buffer: &mut WriteBuffer<B>) -> Result<()> {
+        Ok(())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum VoltageRail {
-    _12V = 0,
-    _5V = 1,
-    _3V3 = 2,
+macro_rules! enum_types {
+    ($($(#[$($type_meta:meta)*])* $type_id:ident { $($(#[$($var_meta:meta)*])* $var_id:ident = $var_code:literal,)* })*) => {
+        $(
+            $(#[$($type_meta)*])*
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+            #[repr(u8)]
+            pub enum $type_id {
+                $($(#[$($var_meta)*])* $var_id = $var_code,)*
+            }
+
+            impl $type_id {
+                #[allow(dead_code)]
+                pub const ALL: &[$type_id] = &[$($type_id::$var_id,)*];
+            }
+
+            impl TryFrom<u8> for $type_id {
+                type Error = Error;
+
+                fn try_from(value: u8) -> Result<Self> {
+                    Ok(match value {
+                        $($var_code => Self::$var_id,)*
+                        _ => return Err(Error::UnknownEnumValue(EnumType::$type_id, value)),
+                    })
+                }
+            }
+
+            impl ValueGet for $type_id {
+                fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+                    <u8>::get(buffer).and_then(Self::try_from)
+                }
+            }
+
+            impl ValuePut for $type_id {
+                fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+                    (*self as u8).put(buffer)
+                }
+            }
+        )*
+    };
 }
 
-impl TryFrom<u8> for VoltageRail {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0 => Self::_12V,
-            1 => Self::_5V,
-            2 => Self::_3V3,
-            _ => return Err(Error::UnknownEnumValue(EnumType::VoltageRail, value)),
-        })
+enum_types! {
+    FanMode {
+        Disconnected = 0x00,
+        Dc = 0x01,
+        Pwm = 0x02,
     }
-}
-
-impl<'i, B: AsMut<[u8]>> Extend<&'i VoltageRail> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i VoltageRail>>(&mut self, iter: T) {
-        for rail in iter {
-            self.push(*rail as u8);
-        }
+    VoltageRail {
+        _12V = 0,
+        _5V = 1,
+        _3V3 = 2,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum LedEffectMode {
-    Rainbow = 0x00,
-    ColorShift = 0x01,
-    ColorPulse = 0x02,
-    ColorWave = 0x03,
-    Fixed = 0x04,
-    Visor = 0x06,
-    Marquee = 0x07,
-    Blink = 0x08,
-    Sequential = 0x09,
-    Rainbow2 = 0x0A,
-}
-
-impl TryFrom<u8> for LedEffectMode {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x00 => Self::Rainbow,
-            0x01 => Self::ColorShift,
-            0x02 => Self::ColorPulse,
-            0x03 => Self::ColorWave,
-            0x04 => Self::Fixed,
-            0x06 => Self::Visor,
-            0x07 => Self::Marquee,
-            0x08 => Self::Blink,
-            0x09 => Self::Sequential,
-            0x0A => Self::Rainbow2,
-            _ => return Err(Error::UnknownEnumValue(EnumType::LedEffectMode, value)),
-        })
+    LedEffectMode {
+        Rainbow = 0x00,
+        ColorShift = 0x01,
+        ColorPulse = 0x02,
+        ColorWave = 0x03,
+        Fixed = 0x04,
+        Visor = 0x06,
+        Marquee = 0x07,
+        Blink = 0x08,
+        Sequential = 0x09,
+        Rainbow2 = 0x0A,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum LedSpeed {
-    Fast = 0x00,
-    Medium = 0x01,
-    Slow = 0x02,
-}
-
-impl TryFrom<u8> for LedSpeed {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x00 => Self::Fast,
-            0x01 => Self::Medium,
-            0x02 => Self::Slow,
-            _ => return Err(Error::UnknownEnumValue(EnumType::LedSpeed, value)),
-        })
+    LedSpeed {
+        Fast = 0x00,
+        Medium = 0x01,
+        Slow = 0x02,
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum LedDirection {
-    Backward = 0x00,
-    Forward = 0x01,
-}
-
-impl TryFrom<u8> for LedDirection {
-    type Error = Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        Ok(match value {
-            0x00 => Self::Backward,
-            0x01 => Self::Forward,
-            _ => return Err(Error::UnknownEnumValue(EnumType::LedDirection, value)),
-        })
+    LedDirection {
+        Backward = 0x00,
+        Forward = 0x01,
+    }
+    Operation {
+        Commit = 0xff,
     }
 }
 
@@ -611,28 +684,20 @@ impl From<&Color> for [u8; 3] {
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i Color> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i Color>>(&mut self, iter: T) {
-        for Color { r, g, b } in iter {
-            self.push(*r);
-            self.push(*g);
-            self.push(*b);
-        }
+impl ValueGet for Color {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let r = u8::get(buffer)?;
+        let g = u8::get(buffer)?;
+        let b = u8::get(buffer)?;
+        Ok(Color { r, g, b })
     }
 }
 
-impl TryFrom<&[u8]> for Color {
-    type Error = Error;
-
-    fn try_from(value: &[u8]) -> Result<Self> {
-        if value.len() < 3 {
-            return Err(Error::InsufficientData(DataType::Color, value.len(), 3));
-        }
-        Ok(Color {
-            r: value[0],
-            g: value[1],
-            b: value[2],
-        })
+impl ValuePut for Color {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.r.put(buffer)?;
+        self.g.put(buffer)?;
+        self.b.put(buffer)
     }
 }
 
@@ -663,36 +728,36 @@ impl From<Status> for u8 {
     }
 }
 
+impl ValueGet for Status {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        <u8>::get(buffer).map(Status::from)
+    }
+}
+
+impl ValuePut for Status {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        u8::from(*self).put(buffer)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootloaderVersion {
     pub major: u8,
     pub minor: u8,
 }
 
-impl TryFrom<&[u8]> for BootloaderVersion {
-    type Error = Error;
-
-    fn try_from(value: &[u8]) -> Result<Self> {
-        if value.len() < 2 {
-            return Err(Error::InsufficientData(
-                DataType::Bootloader,
-                value.len(),
-                2,
-            ));
-        }
-        Ok(BootloaderVersion {
-            major: value[0],
-            minor: value[1],
-        })
+impl ValueGet for BootloaderVersion {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let major = u8::get(buffer)?;
+        let minor = u8::get(buffer)?;
+        Ok(BootloaderVersion { major, minor })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i BootloaderVersion> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i BootloaderVersion>>(&mut self, iter: T) {
-        for BootloaderVersion { major, minor } in iter {
-            self.push(*major);
-            self.push(*minor);
-        }
+impl ValuePut for BootloaderVersion {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.major.put(buffer)?;
+        self.minor.put(buffer)
     }
 }
 
@@ -709,33 +774,24 @@ pub struct FirmwareVersion {
     pub patch: u8,
 }
 
-impl TryFrom<&[u8]> for FirmwareVersion {
-    type Error = Error;
-
-    fn try_from(value: &[u8]) -> Result<Self> {
-        if value.len() < 3 {
-            return Err(Error::InsufficientData(DataType::Firmware, value.len(), 3));
-        }
+impl ValueGet for FirmwareVersion {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let major = u8::get(buffer)?;
+        let minor = u8::get(buffer)?;
+        let patch = u8::get(buffer)?;
         Ok(FirmwareVersion {
-            major: value[0],
-            minor: value[1],
-            patch: value[2],
+            major,
+            minor,
+            patch,
         })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i FirmwareVersion> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FirmwareVersion>>(&mut self, iter: T) {
-        for FirmwareVersion {
-            major,
-            minor,
-            patch,
-        } in iter
-        {
-            self.push(*major);
-            self.push(*minor);
-            self.push(*patch);
-        }
+impl ValuePut for FirmwareVersion {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.major.put(buffer)?;
+        self.minor.put(buffer)?;
+        self.patch.put(buffer)
     }
 }
 
@@ -756,35 +812,28 @@ impl ThermistorsPresence {
     }
 }
 
-impl<'i> TryFrom<&'i [u8]> for ThermistorsPresence {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < THERMISTORS {
-            return Err(Error::InsufficientData(
-                DataType::ThermistorsPresence,
-                value.len(),
-                THERMISTORS as _,
-            ));
+impl ValueGet for ThermistorsPresence {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let mut connected = [false; THERMISTORS];
+        for i in 0..THERMISTORS {
+            let state = u8::get(buffer)?;
+            connected[i] = state != 0;
         }
-        Ok(ThermistorsPresence {
-            connected: [value[0] != 0, value[1] != 0, value[2] != 0, value[3] != 0],
-        })
+        Ok(ThermistorsPresence { connected })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i ThermistorsPresence> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i ThermistorsPresence>>(&mut self, iter: T) {
-        for ThermistorsPresence { connected } in iter {
-            for state in connected {
-                self.push(if *state { 1 } else { 0 });
-            }
+impl ValuePut for ThermistorsPresence {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        for state in &self.connected {
+            buffer.put(if *state { 1u8 } else { 0 })?;
         }
+        Ok(())
     }
 }
 
 macro_rules! value_types {
-    ($($(#[$($type_meta:meta)*])* $type_id:ident: $val_type:ty [$val_min:literal ..= $val_max:literal, $value_scale:literal];)*) => {
+    ($($(#[$($type_meta:meta)*])* $type_id:ident: $val_type:ident [$val_min:literal ..= $val_max:literal, $value_scale:literal];)*) => {
         $(
             $(#[$($type_meta)*])*
             #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -804,15 +853,10 @@ macro_rules! value_types {
                 }
             }
 
-            impl TryFrom<&[u8]> for $type_id {
+            impl TryFrom<$val_type> for $type_id {
                 type Error = Error;
 
-                fn try_from(value: &[u8]) -> Result<Self> {
-                    let value = if let Some((value, _)) = value.split_first_chunk() {
-                        <$val_type>::from_be_bytes(*value)
-                    } else {
-                        return Err(Error::InsufficientData(DataType::$type_id, value.len(), size_of::<$val_type>() as _));
-                    };
+                fn try_from(value: $val_type) -> Result<Self> {
                     if value > $val_max {
                         return Err(Error::BadValue(ValueType::$type_id, value as _));
                     }
@@ -820,11 +864,15 @@ macro_rules! value_types {
                 }
             }
 
-            impl<'i, B: AsMut<[u8]>> Extend<&'i $type_id> for WriteBuffer<B> {
-                fn extend<T: IntoIterator<Item = &'i $type_id>>(&mut self, iter: T) {
-                    for value in iter {
-                        self.write(&value.value.to_be_bytes());
-                    }
+            impl ValueGet for $type_id {
+                fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+                    <$val_type>::get(buffer).and_then(Self::try_from)
+                }
+            }
+
+            impl ValuePut for $type_id {
+                fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+                    self.value.put(buffer)
                 }
             }
 
@@ -857,79 +905,9 @@ macro_rules! value_types {
 
 value_types! {
     Percents: u8 [0..=100, 1.0];
-    Rpm: u16 [0..=60000, 1.0];
+    Rpm: u16 [0..=5000, 1.0];
     CentiCelsius: u16 [0..=20000, 0.01];
-    CentiVolts: u16 [0..=2000, 0.01];
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ThermistorTemperature {
-    pub sensor: Thermistor,
-    pub temperature: CentiCelsius,
-}
-
-impl<'i> TryFrom<&'i [u8]> for ThermistorTemperature {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < 3 {
-            return Err(Error::InsufficientData(
-                DataType::ThermistorTemperature,
-                value.len(),
-                3,
-            ));
-        }
-        Ok(Self {
-            sensor: value[0].try_into()?,
-            temperature: value[1..].try_into()?,
-        })
-    }
-}
-
-impl<'i, B: AsMut<[u8]>> Extend<&'i ThermistorTemperature> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i ThermistorTemperature>>(&mut self, iter: T) {
-        for ThermistorTemperature {
-            sensor,
-            temperature,
-        } in iter
-        {
-            self.push((*sensor).into());
-            self.extend([temperature]);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RailVoltage {
-    pub rail: VoltageRail,
-    pub voltage: CentiVolts,
-}
-
-impl<'i> TryFrom<&'i [u8]> for RailVoltage {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < 3 {
-            return Err(Error::InsufficientData(
-                DataType::RailVoltage,
-                value.len(),
-                3,
-            ));
-        }
-        Ok(Self {
-            rail: value[0].try_into()?,
-            voltage: value[1..].try_into()?,
-        })
-    }
-}
-
-impl<'i, B: AsMut<[u8]>> Extend<&'i RailVoltage> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i RailVoltage>>(&mut self, iter: T) {
-        for RailVoltage { rail, voltage } in iter {
-            self.push(*rail as u8);
-            self.extend([voltage]);
-        }
-    }
+    MilliVolts: u16 [0..=20000, 0.001];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -937,106 +915,50 @@ pub struct FanModes {
     pub modes: [FanMode; FANS],
 }
 
-impl<'i> TryFrom<&'i [u8]> for FanModes {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < FANS {
-            return Err(Error::InsufficientData(
-                DataType::FanMode,
-                value.len(),
-                FANS as _,
-            ));
+impl ValueGet for FanModes {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let mut modes = [FanMode::Disconnected; FANS];
+        for mode in &mut modes {
+            *mode = FanMode::get(buffer)?;
         }
-        Ok(FanModes {
-            modes: [
-                value[0].try_into()?,
-                value[1].try_into()?,
-                value[2].try_into()?,
-                value[3].try_into()?,
-                value[4].try_into()?,
-                value[5].try_into()?,
-            ],
-        })
+        Ok(FanModes { modes })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i FanModes> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FanModes>>(&mut self, iter: T) {
-        for FanModes { modes } in iter {
-            for &mode in modes {
-                self.push(mode as u8);
-            }
+impl ValuePut for FanModes {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        for mode in &self.modes {
+            mode.put(buffer)?;
         }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FanRpm {
-    pub fan: Fan,
-    pub rpm: Rpm,
-}
-
-impl<'i> TryFrom<&'i [u8]> for FanRpm {
-    type Error = Error;
-
-    fn try_from(value: &'i [u8]) -> Result<Self> {
-        if value.len() < 3 {
-            return Err(Error::InsufficientData(DataType::FanRpm, value.len(), 3));
-        }
-        Ok(FanRpm {
-            fan: value[0].try_into()?,
-            rpm: value[1..].try_into()?,
-        })
-    }
-}
-
-impl<'i, B: AsMut<[u8]>> Extend<&'i FanRpm> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i FanRpm>>(&mut self, iter: T) {
-        for FanRpm { fan, rpm } in iter {
-            self.push((*fan).into());
-            self.extend([rpm]);
-        }
+        Ok(())
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LedChannelState {
-    pub channel: u8,
-    pub state: u8,
+    pub channel: LedCh,
+    pub state: bool,
 }
 
-impl TryFrom<&[u8]> for LedChannelState {
-    type Error = Error;
-
-    fn try_from(data: &[u8]) -> Result<Self> {
-        if data.len() < 2 {
-            return Err(Error::InsufficientData(
-                DataType::LedChannelState,
-                data.len(),
-                2,
-            ));
-        }
-        Ok(LedChannelState {
-            channel: data[0],
-            state: data[1],
-        })
+impl ValueGet for LedChannelState {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let channel = <_>::get(buffer)?;
+        let state = u8::get(buffer)? != 0;
+        Ok(LedChannelState { channel, state })
     }
 }
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i LedChannelState> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i LedChannelState>>(&mut self, iter: T) {
-        for LedChannelState { channel, state } in iter {
-            self.push(*channel);
-            self.push(*state);
-        }
+impl ValuePut for LedChannelState {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.channel.put(buffer)?;
+        buffer.put(if self.state { 1u8 } else { 0 })
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct LedEffect {
-    pub channel: u8,
-    pub start_led: u8,
+    pub channel: LedCh,
+    pub start_led: Led,
     pub num_leds: u8,
     pub mode: LedEffectMode,
     pub speed: LedSpeed,
@@ -1045,32 +967,23 @@ pub struct LedEffect {
     pub colors: Vec<Color>,
 }
 
-impl TryFrom<&[u8]> for LedEffect {
-    type Error = Error;
+impl ValueGet for LedEffect {
+    fn get<B: AsRef<[u8]>>(buffer: &mut ReadBuffer<B>) -> Result<Self> {
+        let channel = <_>::get(buffer)?;
+        let start_led = <_>::get(buffer)?;
+        let num_leds = <_>::get(buffer)?;
+        let mode = <_>::get(buffer)?;
+        let speed = <_>::get(buffer)?;
+        let direction = <_>::get(buffer)?;
+        let random_colors = u8::get(buffer)? != 0;
 
-    fn try_from(data: &[u8]) -> Result<Self> {
-        if data.len() < 2 {
-            return Err(Error::InsufficientData(DataType::LedEffect, data.len(), 2));
+        let _ = Operation::get(buffer)?;
+        let mut colors = Vec::new();
+        for _ in 0..0xff {
+            colors.push(Color::get(buffer)?);
         }
-        Ok(LedEffect {
-            channel: data[0],
-            start_led: data[1],
-            num_leds: data[2],
-            mode: data[3].try_into()?,
-            speed: data[4].try_into()?,
-            direction: data[5].try_into()?,
-            random_colors: data[6] != 0,
-            colors: data[7..]
-                .chunks(3)
-                .map(Color::try_from)
-                .collect::<Result<Vec<_>>>()?,
-        })
-    }
-}
 
-impl<'i, B: AsMut<[u8]>> Extend<&'i LedEffect> for WriteBuffer<B> {
-    fn extend<T: IntoIterator<Item = &'i LedEffect>>(&mut self, iter: T) {
-        for LedEffect {
+        Ok(LedEffect {
             channel,
             start_led,
             num_leds,
@@ -1079,17 +992,24 @@ impl<'i, B: AsMut<[u8]>> Extend<&'i LedEffect> for WriteBuffer<B> {
             direction,
             random_colors,
             colors,
-        } in iter
-        {
-            self.push(*channel);
-            self.push(*start_led);
-            self.push(*num_leds);
-            self.push(*mode as u8);
-            self.push(*speed as u8);
-            self.push(*direction as u8);
-            self.push(if *random_colors { 1 } else { 0 });
-            self.push(0xFF);
-            self.extend(colors);
+        })
+    }
+}
+
+impl ValuePut for LedEffect {
+    fn put<B: AsMut<[u8]>>(&self, buffer: &mut WriteBuffer<B>) -> Result<()> {
+        self.channel.put(buffer)?;
+        self.start_led.put(buffer)?;
+        self.num_leds.put(buffer)?;
+        self.mode.put(buffer)?;
+        self.speed.put(buffer)?;
+        self.direction.put(buffer)?;
+        buffer.put(if self.random_colors { 1u8 } else { 0 })?;
+        //(self.colors.len() as u8).put(buffer)?;
+        0xffu8.put(buffer)?;
+        for color in &self.colors {
+            color.put(buffer)?;
         }
+        Ok(())
     }
 }
